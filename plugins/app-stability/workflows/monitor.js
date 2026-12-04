@@ -1,13 +1,13 @@
 export const meta = {
   name: 'monitor',
   description: 'Poll Firebase Crashlytics for fresh, regressed and trending issues and triage each one into a fix PR or a GitHub issue',
-  whenToUse: 'Run from the /app-stability:monitor command. args is an array of CLI-style strings: --base <branch>, --hours <n>, --label <name>, --trend-factor <n>, --trend-min-events <n>, --no-trending, --dry-run, and app package / bundle IDs.',
+  whenToUse: 'Run from the /app-stability:monitor command. args is an array of CLI-style strings: --base <branch>, --hours <n>, --label <name>, --trend-factor <n>, --trend-min-events <n>, --no-trending, --stale-minors <n>, --dry-run, and app package / bundle IDs.',
   phases: [
     { title: 'Discover', detail: 'Detect the stack, resolve Firebase app IDs and list fresh, regressed and trending Crashlytics issues' },
     { title: 'Check Existing', detail: 'Look for GitHub issues, PRs and commits that already reference each Crashlytics issue' },
     { title: 'Extract', detail: 'Fetch issue details, the latest stack trace and affected versions' },
-    { title: 'Classify', detail: 'Classify crash type and auto-fix confidence per issue' },
-    { title: 'Triage', detail: 'Open fix PRs (high confidence) or file / update GitHub issues (low confidence)' },
+    { title: 'Classify', detail: 'Skip crashes seen only on old versions, check whether the code already handles the error, then classify crash type and auto-fix confidence' },
+    { title: 'Triage', detail: 'Group issues with the same stack trace, then open fix PRs (high confidence) or file / update GitHub issues (low confidence)' },
     { title: 'Annotate', detail: 'Add an app-stability note to each triaged Crashlytics issue' },
   ],
 }
@@ -41,6 +41,16 @@ package_name: the top-level \`name:\` value in pubspec.yaml.`,
     test: v => `${v.flutter_cmd || 'flutter'} test <test file>`,
     testLocation: 'lib/<path>.dart → test/<path>_test.dart; packages/<pkg>/lib/<path>.dart → packages/<pkg>/test/<path>_test.dart',
     testConventions: 'Follow the test conventions in the repository\'s CLAUDE.md / README and the style of the existing tests next to the file (for example bloc_test for cubits and blocs, and the repo\'s mocking library and mock helpers).',
+    // Where the app version lives, read at a git ref. The `version:` line looks like "5.21.8+5533".
+    versionFile: 'pubspec.yaml',
+    versionLine: '^version:',
+    // Error reasons that name the API that failed even when the trace has no app frame. Each maps to
+    // the call to search for and the handling that stops the report.
+    knownErrorReasons: `   - flutter_error_reason "thrown image failed to precache" (or "image failed to precache"): a
+     precacheImage(...) call without onError. Search: precacheImage( . Handled when the call passes onError.
+   - flutter_error_reason "resolving an image codec" / "image resource service" with NetworkImage or
+     Image.network frames: an image widget without an error handler. Search: Image.network( and NetworkImage( .
+     Handled when the widget showing it passes errorBuilder (or the provider is resolved with an onError listener).`,
   },
 }
 
@@ -90,6 +100,8 @@ const DISCOVERY_SCHEMA = {
       },
     },
     skipped_noted: { type: 'array', items: { type: 'string' } },
+    base_ref: { type: 'string' },
+    current_version: { type: 'string' },
     issues: {
       type: 'array',
       items: {
@@ -120,6 +132,7 @@ const ISSUE_EXTRACTION = {
     issue_title: { type: 'string' },
     stack_trace: { type: 'string' },
     affected_versions: { type: 'string' },
+    affected_release_date: { type: 'string' },
     user_count: { type: 'string' },
     first_seen: { type: 'string' },
     last_seen: { type: 'string' },
@@ -138,8 +151,12 @@ const CLASSIFIED_SCHEMA = {
     fix_description: { type: 'string' },
     scope: { type: 'string' },
     title_summary: { type: 'string' },
+    already_handled: { type: 'boolean' },
+    call_sites: { type: 'string' },
+    handled_by_commit: { type: 'string' },
+    handled_in_version: { type: 'string' },
   },
-  required: ['issue_id', 'crash_type', 'confidence', 'affected_file', 'fix_description', 'scope', 'title_summary'],
+  required: ['issue_id', 'crash_type', 'confidence', 'affected_file', 'fix_description', 'scope', 'title_summary', 'already_handled'],
 }
 
 const TRIAGE_RESULT_SCHEMA = {
@@ -183,6 +200,8 @@ const NOTE_PREFIX = 'app-stability:'
 // --trend-factor <n>      a version's event rate must be n times its baseline rate to trend (default 3)
 // --trend-min-events <n>  a version needs at least n events in the window to trend (default 10)
 // --no-trending     only look for fresh and regressed issues
+// --stale-minors <n>  skip an issue whose affected versions are all at least n minor versions behind
+//                     the version on the base branch (default 2; 0 turns the check off)
 // --dry-run         stop after Classify, write nothing
 // remaining args    Android package names / iOS bundle IDs
 
@@ -193,6 +212,7 @@ let dryRun = false
 let trending = true
 let trendFactor = 3
 let trendMinEvents = 10
+let staleMinors = 2
 const packageArgs = []
 const rawArgs = args ? (Array.isArray(args) ? args : String(args).split(/\s+/)) : []
 for (let i = 0; i < rawArgs.length; i++) {
@@ -210,6 +230,9 @@ for (let i = 0; i < rawArgs.length; i++) {
   } else if (a === '--trend-min-events' && i + 1 < rawArgs.length) {
     const n = parseInt(rawArgs[++i], 10)
     if (n > 0) trendMinEvents = n
+  } else if (a === '--stale-minors' && i + 1 < rawArgs.length) {
+    const n = parseInt(rawArgs[++i], 10)
+    if (n >= 0) staleMinors = n
   } else if (a === '--no-trending') {
     trending = false
   } else if (a === '--dry-run') {
@@ -250,6 +273,17 @@ line. If firebase_auth is "ok" and the tools are missing, also stop with mcp_una
 Pick the first that matches:
 ${stackDetectLines}
 If none matches, return stack="" and stack_vars={}.
+
+## Step 0b: Base branch and current app version
+${prBaseBranch
+  ? `base_ref = "origin/${prBaseBranch}". Run: git fetch origin ${prBaseBranch} --quiet`
+  : `Find the default branch: git symbolic-ref --short refs/remotes/origin/HEAD (for example "origin/main"); that is
+base_ref. Run: git fetch origin <branch> --quiet`}
+If the fetch fails (no remote, offline), use base_ref="HEAD".
+current_version: the app version at base_ref, without the build number. ${Object.values(STACKS)
+  .map(s => `For a ${s.label} stack: git show <base_ref>:${s.versionFile} | grep -m1 -E '${s.versionLine}' (e.g. "5.21.8+5533" → "5.21.8").`)
+  .join(' ')}
+For any other stack, or if it can't be read, current_version="".
 
 ## Step 1: Resolve package IDs → Firebase app IDs
 ${packageArgs.length
@@ -305,7 +339,8 @@ For each candidate call crashlytics_list_notes(appId, issueId). If any note body
 "${NOTE_PREFIX}", drop the issue and add its id to skipped_noted, UNLESS its signals include
 SIGNAL_REGRESSED, in which case keep it.
 
-Return stack, stack_vars, apps, issues (after Step 4), skipped_noted, mcp_unavailable=false, and a short message.`,
+Return stack, stack_vars, base_ref, current_version, apps, issues (after Step 4), skipped_noted,
+mcp_unavailable=false, and a short message.`,
   { phase: 'Discover', schema: DISCOVERY_SCHEMA }
 )
 
@@ -325,6 +360,8 @@ if (discovery.mcp_unavailable) {
 const stackKey = STACKS[discovery.stack] ? discovery.stack : ''
 const stack = stackKey ? STACKS[stackKey] : null
 const vars = discovery.stack_vars || {}
+const baseRef = discovery.base_ref || (prBaseBranch ? `origin/${prBaseBranch}` : 'HEAD')
+const currentVersion = discovery.current_version || ''
 log(stack ? `Stack: ${stack.label}.` : 'No supported stack detected: issues will be filed as GitHub issues, never auto-fixed.')
 
 if ((discovery.skipped_noted || []).length) {
@@ -350,6 +387,63 @@ const dedupedIssues = [...issueGroups.values()]
 const isRegressed = i => (i.signals || []).includes('SIGNAL_REGRESSED')
 
 const isTrending = i => (i.signals || []).includes('TRENDING')
+
+// ── Versions (plain JS) ────────────────────────────────────────────────────
+// "5.11.0 (5488)" → [5, 11, 0]. Anything without major.minor → null.
+const parseVersion = v => {
+  const m = String(v || '').match(/(\d+)\.(\d+)(?:\.(\d+))?/)
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3] || 0)] : null
+}
+const compareVersions = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
+const affectedVersionList = i =>
+  String(i.affected_versions || '')
+    .split(',')
+    .map(v => v.trim())
+    .filter(Boolean)
+const newestAffected = i =>
+  affectedVersionList(i)
+    .map(v => ({ label: v, parsed: parseVersion(v) }))
+    .filter(v => v.parsed)
+    .sort((a, b) => compareVersions(b.parsed, a.parsed))[0] || null
+
+// Stale: every affected version is at least `staleMinors` minor versions behind the base branch's
+// version (a major version behind always counts). Unparseable versions never count as stale.
+const staleDetail = i => {
+  if (!staleMinors) return ''
+  const current = parseVersion(currentVersion)
+  const versions = affectedVersionList(i)
+  if (!current || !versions.length || versions.some(v => !parseVersion(v))) return ''
+  const newest = newestAffected(i)
+  const behind = newest.parsed[0] < current[0] ? Infinity : newest.parsed[0] > current[0] ? -1 : current[1] - newest.parsed[1]
+  if (behind < staleMinors) return ''
+  const released = i.affected_release_date ? `, released ${i.affected_release_date}` : ''
+  return `only seen on ${versions.join(', ')}${released}; the current version on ${baseRef} is ${currentVersion}`
+}
+
+// Handled: the code at baseRef already handles the error, and no affected version is at or past the
+// version that shipped the handling (if one is, the handling did not stop the crash). When that version
+// is unknown, the crash must be older than the base branch's version. Without versions to compare, it
+// is not skipped: a human looks at it.
+const handledHoldsFor = i => {
+  if (!i.already_handled) return false
+  const shipped = parseVersion(i.handled_in_version) || parseVersion(currentVersion)
+  const newest = newestAffected(i)
+  if (!shipped || !newest) return false
+  return compareVersions(newest.parsed, shipped) < 0
+}
+const handledDetail = i =>
+  `already handled in code at ${baseRef}${i.handled_by_commit ? ` since ${i.handled_by_commit}` : ''}${i.handled_in_version ? ` (shipped in ${i.handled_in_version})` : ''}; only seen on ${i.affected_versions || 'older versions'}`
+
+// Same crash under several Crashlytics issue IDs (for example the same event filed once as FATAL and
+// once as NON_FATAL): same exception and frames, whatever the error type.
+const signatureOf = i => {
+  if (i.data_unavailable || !i.stack_trace) return ''
+  return i.stack_trace
+    .split('\n')
+    .map(l => l.trim().replace(/\s+/g, ' '))
+    .filter(l => l && !/^\(first app frame\)$/.test(l))
+    .join('\n')
+}
 const trendingIssues = dedupedIssues.filter(isTrending)
 
 log(`Found ${dedupedIssues.length} issue(s) across ${discovery.apps.length} app(s) in the last ${hours}h${trendingIssues.length ? `, ${trendingIssues.length} trending` : ''}.`)
@@ -408,11 +502,15 @@ issueId: ${issue.issue_id}
    are not the root cause: keep them, but mark the first frame after them with "(first app frame)".
 3. crashlytics_get_top_versions(appId, filter={issueId}) → affected_versions: comma-separated displayNames.
    user_count: total impacted users from that report (fallback: "${issue.user_count || ''}").
+4. affected_release_date: when the newest affected version was set in the repository, as YYYY-MM-DD.${stack ? `
+   Run: git log ${baseRef} -1 --format=%as -S 'version: <newest affected version without the build part>' -- ${stack.versionFile}
+   (e.g. -S 'version: 5.11.0'). "" if nothing matches.` : ' "" (no supported stack).'}
 
 If the tools fail or return no event, set data_unavailable=true and keep whatever stack_trace you got
 ("" if nothing). Otherwise data_unavailable=false.
 
-Return issue_id, issue_title, stack_trace, affected_versions, user_count, first_seen, last_seen, data_unavailable.`,
+Return issue_id, issue_title, stack_trace, affected_versions, affected_release_date, user_count, first_seen, last_seen,
+data_unavailable.`,
     { label: `extract:${issue.issue_id}`, phase: 'Extract', schema: ISSUE_EXTRACTION }
   ).then(r => ({
     ...issue,
@@ -460,7 +558,29 @@ ${confidenceRules}
   (e.g. "guard null controller in VideoCubit.seek", "fall back when translation id is unknown").
   NEVER generic phrases like "fix crash". Do not include the issue ID.
 
-Return issue_id, crash_type, confidence, affected_file, fix_description, scope, title_summary.`,
+Then check whether the code already handles this error. Read the code at ${baseRef} (git show ${baseRef}:<path>,
+git grep <pattern> ${baseRef}), never the working tree: it may be on an unrelated branch.
+- call_sites: every place the failing call happens, as "path:line" separated by ", ".
+  - With an affected_file: the line from the trace in that file.
+  - Without one (the trace has only framework/SDK frames): find the API that failed from the error
+    message and the customKeys (for example flutter_error_reason), then list EVERY call to it in the
+    project's own code, not just one or two candidates.${stack ? ` Known reasons for this stack:
+${stack.knownErrorReasons}` : ''}
+- already_handled: true only when EVERY call site already has the handling your fix would add (the guard,
+  the try/catch, the onError / errorBuilder). false if any call site lacks it, if you found no call site,
+  or if you are unsure. Only judge from the code you read.
+- When already_handled is true:
+  - handled_by_commit: the commit that added the handling, as "<short sha> (<subject>)". Find it with
+    git log ${baseRef} -S '<the handling code>' --format='%h %s' -- <file> (the oldest matching commit).
+  - handled_in_version: the first app version that shipped it. Try: git tag --contains <sha> --sort=v:refname | head -1.${stack ? `
+    If there are no tags: the version in ${stack.versionFile} at the first commit after <sha> on ${baseRef} that changed it
+    (git log --reverse --format=%h <sha>..${baseRef} -- ${stack.versionFile} | head -1, then git show <that>:${stack.versionFile}).` : ''}
+    Without the build part (e.g. "5.21.0"). "" if you can't tell.
+- When already_handled is false: handled_by_commit="" and handled_in_version="". If you found call sites
+  without the handling, name them in fix_description.
+
+Return issue_id, crash_type, confidence, affected_file, fix_description, scope, title_summary, already_handled,
+call_sites, handled_by_commit, handled_in_version.`,
     { label: `classify:${extraction.issue_id}`, phase: 'Classify', schema: CLASSIFIED_SCHEMA }
   ).then(r =>
     r
@@ -475,7 +595,11 @@ const processed = (
     checked =>
       checked.status === 'pr_merged' || checked.status === 'pr_open'
         ? checked // already handled: skip Extract/Classify
-        : extract(checked).then(classify),
+        : extract(checked).then(extraction => {
+            const stale = staleDetail(extraction)
+            // Only on old versions: nothing to fix in today's code, so skip Classify.
+            return stale ? { ...extraction, stale_version: stale } : classify(extraction)
+          }),
   )
 ).filter(Boolean)
 
@@ -487,13 +611,58 @@ const prOpenSkipped = processed
   .filter(c => c.status === 'pr_open')
   .map(issue => ({ ...issue, action_taken: 'skipped_pr_open', reason: `A PR is already open for this issue: ${issue.existing_pr_url}` }))
 
-const classifiedIssues = processed.filter(c => c.status !== 'pr_merged' && c.status !== 'pr_open' && c.confidence)
+const staleResults = processed
+  .filter(c => c.stale_version)
+  .map(issue => ({ ...issue, action_taken: 'stale_version', reason: issue.stale_version }))
+
+const isOpenWork = c => c.status === 'pr_merged' || c.status === 'pr_open'
+const handledResults = processed
+  .filter(c => !isOpenWork(c) && !c.stale_version && c.confidence && handledHoldsFor(c))
+  .map(issue => ({ ...issue, action_taken: 'already_handled', reason: handledDetail(issue) }))
+const handledIds = new Set(handledResults.map(r => r.issue_id))
+
+// A crash still seen on the version that shipped its handling: the handling did not hold.
+const handlingFailed = c =>
+  c.already_handled && !handledHoldsFor(c)
+    ? `The code at ${baseRef} already has handling${c.handled_by_commit ? ` from ${c.handled_by_commit}` : ''}${c.handled_in_version ? `, shipped in ${c.handled_in_version}` : ''}, but the crash is still seen on ${c.affected_versions}: that handling does not stop it.`
+    : ''
+
+const classifiedAll = processed
+  .filter(c => !isOpenWork(c) && !c.stale_version && c.confidence && !handledIds.has(c.issue_id))
+  .map(c => {
+    const failed = handlingFailed(c)
+    return failed ? { ...c, handling_failed: failed, confidence: 'low' } : c
+  })
+
+// Group classified issues with the same stack trace: one PR or GitHub issue per group. The primary is
+// the issue with existing GitHub work if any, so its issue gets the comment or the closing PR.
+const groups = new Map()
+for (const c of classifiedAll) {
+  const key = signatureOf(c) || `id:${c.issue_id}`
+  if (!groups.has(key)) groups.set(key, [])
+  groups.get(key).push(c)
+}
+const statusRank = c => (c.status === 'issue_open' ? 0 : 1)
+const classifiedIssues = [...groups.values()].map(group => {
+  const [primary, ...rest] = [...group].sort((a, b) => statusRank(a) - statusRank(b))
+  if (!rest.length) return primary
+  return {
+    ...primary,
+    // One confidence for the group: the fix must hold for every issue in it.
+    confidence: group.every(c => c.confidence === 'high') ? 'high' : 'low',
+    related: rest.map(r => ({ issue_id: r.issue_id, app_id: r.app_id, url: r.url, error_type: r.error_type || 'unknown' })),
+  }
+})
 const highConf = classifiedIssues.filter(c => c.confidence === 'high')
 const lowConf = classifiedIssues.filter(c => c.confidence !== 'high')
+const groupedCount = classifiedIssues.reduce((n, c) => n + (c.related || []).length, 0)
 
 log(`Check Existing: ${alreadyFixedResults.length} already fixed, ${prOpenSkipped.length} with an open PR (skipped).`)
+if (staleResults.length || handledResults.length) {
+  log(`Skipped ${staleResults.length} seen only on old versions and ${handledResults.length} already handled in code at ${baseRef}.`)
+}
 if (classifiedIssues.length) {
-  log(`Classified: ${highConf.length} high-confidence (auto-fix), ${lowConf.length} low-confidence (GitHub issue).`)
+  log(`Classified: ${highConf.length} high-confidence (auto-fix), ${lowConf.length} low-confidence (GitHub issue)${groupedCount ? `; ${groupedCount} issue(s) grouped with one that has the same stack trace` : ''}.`)
 }
 
 const plannedAction = i => {
@@ -519,9 +688,14 @@ if (dryRun) {
       action: plannedAction(i),
       regressed_after_pr: i.regressed_after_pr || '',
       fix_description: i.fix_description,
+      call_sites: i.call_sites || '',
+      handling_failed: i.handling_failed || '',
+      related_issue_ids: (i.related || []).map(r => r.issue_id),
     })),
     already_fixed: alreadyFixedResults.map(r => ({ issue_id: r.issue_id, pr_url: r.existing_pr_url })),
     skipped_pr_open: prOpenSkipped.map(r => ({ issue_id: r.issue_id, pr_url: r.existing_pr_url })),
+    stale_version: staleResults.map(r => ({ issue_id: r.issue_id, reason: r.reason })),
+    already_handled: handledResults.map(r => ({ issue_id: r.issue_id, reason: r.reason })),
     trending: trendingIssues.map(i => ({ issue_id: i.issue_id, title: i.title, trend_detail: i.trend_detail || '' })),
   }
 }
@@ -537,7 +711,10 @@ Signals: ${(issue.signals || []).join(', ') || '(none)'}  |  Error type: ${issue
 Users affected: ${issue.user_count}  |  Affected versions: ${issue.affected_versions}
 First seen: ${issue.first_seen}  |  Last seen: ${issue.last_seen}${issue.regressed_after_pr ? `
 Regressed after merged PR: ${issue.regressed_after_pr} (that fix did not hold)` : ''}${issue.trend_detail ? `
-Trending: ${issue.trend_detail.replace(/\n+/g, '; ')}` : ''}`
+Trending: ${issue.trend_detail.replace(/\n+/g, '; ')}` : ''}${issue.call_sites ? `
+Call sites: ${issue.call_sites}` : ''}${issue.handling_failed ? `
+Existing handling: ${issue.handling_failed}` : ''}${(issue.related || []).length ? `
+Same crash also reported as: ${issue.related.map(r => `${r.issue_id} (${r.error_type}, ${r.url})`).join('; ')}. It is one crash under ${issue.related.length + 1} Crashlytics issues (for example one FATAL and one NON_FATAL), so don't add up their counts as separate impact.` : ''}`
 
 const regressionTestStep = issue => `2b. Add a regression test for the fix (required unless the code is genuinely untestable):
    - Find the mirrored test file (${stack.testLocation}) for ${issue.affected_file}. Extend it if it exists,
@@ -575,13 +752,13 @@ ${regressionTestStep(issue)}
 4. If analysis passes, stage only the fixed source file and the test file(s) you added or changed
    (never git add -A or git add .), then commit and open a PR.
    Commit subject AND PR title (gh pr create --title): "fix(${issue.scope || 'app'}): ${issue.title_summary}"
-   The commit body must end with the footer line: "Crashlytics: crashlytics/${issue.issue_id}"
-   (used for deduplication; keep the issue ID out of the subject and PR title).
+   The commit body must end with the footer line(s): ${[issue.issue_id, ...(issue.related || []).map(r => r.issue_id)].map(id => `"Crashlytics: crashlytics/${id}"`).join(', ')}
+   (one per line, used for deduplication; keep the issue IDs out of the subject and PR title).
    ${prBaseBranch
      ? `PR target branch: "${prBaseBranch}": pass --base ${prBaseBranch} to gh pr create.`
      : `PR target branch: the repository default branch: omit --base.`}
    The PR body must include${existingIssueUrl ? `, on its own line, "Closes ${issueNumberRef(existingIssueUrl)}",` : ''} the line
-   "Crashlytics issue: ${issue.issue_id}", every evidence line above, and the stack trace.
+   "Crashlytics issue: ${[issue.issue_id, ...(issue.related || []).map(r => r.issue_id)].join(', ')}", every evidence line above, and the stack trace.
 
 Follow the repository's own rules (CLAUDE.md, CONTRIBUTING) for commits and tooling. Use Conventional
 Commits ("fix:"). Stage files individually.
@@ -620,7 +797,7 @@ if (classifiedIssues.length) {
      --title "Crashlytics (${issue.crash_type}): ${issue.title_summary || issue.issue_title}"
      --label "${issueLabel}"
    The body must include:
-- Issue ID: ${issue.issue_id}
+- Issue ID: ${[issue.issue_id, ...(issue.related || []).map(r => r.issue_id)].join(', ')}
 - Crash type: ${issue.crash_type}
 - Confidence: ${issue.confidence}
 - Affected file: ${issue.affected_file || '(not identified)'}
@@ -656,14 +833,25 @@ Return action_taken="comment_added", github_issue_url="${issue.existing_issue_ur
 }
 
 // ── Phase: Annotate ────────────────────────────────────────────────────────
-const allResults = [...triageResults.filter(Boolean), ...prOpenSkipped, ...alreadyFixedResults]
-const toNote = allResults.filter(r => ['pr_opened', 'github_issue_filed', 'comment_added'].includes(r.action_taken))
+// Each grouped issue gets the same outcome as its primary.
+const expandRelated = r =>
+  r ? [r, ...(r.related || []).map(rel => ({ ...r, ...rel, related: [], grouped_with: r.issue_id }))] : []
+const allResults = [
+  ...triageResults.flatMap(expandRelated),
+  ...prOpenSkipped,
+  ...alreadyFixedResults,
+  ...staleResults,
+  ...handledResults,
+]
+const toNote = allResults.filter(r =>
+  ['pr_opened', 'github_issue_filed', 'comment_added', 'stale_version', 'already_handled'].includes(r.action_taken)
+)
 
 let annotate = { noted: [], failed: [] }
 if (toNote.length) {
   phase('Annotate')
   const lines = toNote
-    .map(r => `- appId=${r.app_id} issueId=${r.issue_id} action=${r.action_taken} url=${r.pr_url || r.github_issue_url || ''}`)
+    .map(r => `- appId=${r.app_id} issueId=${r.issue_id} action=${r.action_taken} detail=${r.pr_url || r.github_issue_url || r.reason || ''}`)
     .join('\n')
   annotate =
     (await agent(
@@ -671,8 +859,8 @@ if (toNote.length) {
 (load it with ToolSearch, query "crashlytics").
 
 Get today's date with: date -u +%Y-%m-%d
-Note body, exactly: "${NOTE_PREFIX} <action> <url> (<date>)"
-These notes mark the issue as triaged so later runs skip it.
+Note body, exactly: "${NOTE_PREFIX} <action> <detail> (<date>)"
+These notes mark the issue as triaged so later runs skip it. A later regression is still triaged.
 
 ${lines}
 
@@ -687,7 +875,7 @@ const ghIssues = allResults.filter(r => r.action_taken === 'github_issue_filed')
 const comments = allResults.filter(r => r.action_taken === 'comment_added')
 const regressed = allResults.filter(r => r.regressed_after_pr)
 
-log(`Done. ${prs.length} PR(s) opened, ${ghIssues.length} GitHub issue(s) filed, ${comments.length} comment(s) added, ${alreadyFixedResults.length} already fixed, ${prOpenSkipped.length} with an open PR, ${regressed.length} regressed after a merged PR.`)
+log(`Done. ${prs.length} PR(s) opened, ${ghIssues.length} GitHub issue(s) filed, ${comments.length} comment(s) added, ${alreadyFixedResults.length} already fixed, ${prOpenSkipped.length} with an open PR, ${staleResults.length} only on old versions, ${handledResults.length} already handled in code, ${regressed.length} regressed after a merged PR.`)
 
 return {
   dry_run: false,
@@ -699,6 +887,9 @@ return {
   comments_added: comments.map(r => ({ issue_id: r.issue_id, url: r.github_issue_url })),
   already_fixed: alreadyFixedResults.map(r => ({ issue_id: r.issue_id, pr_url: r.existing_pr_url })),
   skipped_pr_open: prOpenSkipped.map(r => ({ issue_id: r.issue_id, pr_url: r.existing_pr_url })),
+  stale_version: staleResults.map(r => ({ issue_id: r.issue_id, reason: r.reason })),
+  already_handled: handledResults.map(r => ({ issue_id: r.issue_id, reason: r.reason })),
+  grouped: allResults.filter(r => r.grouped_with).map(r => ({ issue_id: r.issue_id, grouped_with: r.grouped_with })),
   regressed: regressed.map(r => ({ issue_id: r.issue_id, previous_pr: r.regressed_after_pr })),
   trending: trendingIssues.map(i => ({ issue_id: i.issue_id, title: i.title, trend_detail: i.trend_detail || '' })),
   notes_failed: annotate.failed,

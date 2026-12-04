@@ -18,7 +18,8 @@ const SIGNALS = { i4: ['SIGNAL_REGRESSED'], i6: ['TRENDING'] }
 const TREND = '5.12.3 (5496): 15 events in the last 24h vs 0 in the previous 7 days'
 const HIGH = new Set(['i1', 'i5'])
 
-async function run(argv, { stack = 'flutter', mcpUnavailable = false, firebaseAuth = 'not_logged_in' } = {}) {
+// extra: issues added to the fixture, keyed by id: { versions, trace, errorType, confidence, handled: { commit, version } }
+async function run(argv, { stack = 'flutter', mcpUnavailable = false, firebaseAuth = 'not_logged_in', extra = {} } = {}) {
   const calls = []
   const prompts = {}
   const agent = async (prompt, opts = {}) => {
@@ -32,13 +33,16 @@ async function run(argv, { stack = 'flutter', mcpUnavailable = false, firebaseAu
         mcp_unavailable: false,
         stack,
         stack_vars: { flutter_cmd: 'fvm flutter', package_name: 'my_app' },
+        base_ref: 'origin/develop',
+        current_version: '5.21.8',
         apps: [{ package_id: 'com.example', app_id: '1:1:android:x', platform: 'android' }],
-        issues: ['i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i1'].map(issueId => ({
+        issues: ['i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i1', ...Object.keys(extra)].map(issueId => ({
           issue_id: issueId,
           app_id: '1:1:android:x',
           title: `title ${issueId}`,
           url: `https://console/${issueId}`,
           signals: SIGNALS[issueId] || ['SIGNAL_FRESH'],
+          error_type: (extra[issueId] && extra[issueId].errorType) || 'FATAL',
           ...(issueId === 'i6' ? { trend_detail: TREND } : {}),
         })),
       }
@@ -46,17 +50,32 @@ async function run(argv, { stack = 'flutter', mcpUnavailable = false, firebaseAu
     if (label.startsWith('check-existing')) {
       return {
         issue_id: id,
-        status: STATUS[id],
+        status: STATUS[id] || 'no_existing_work',
         existing_pr_url: `https://github/pr/${id}`,
         existing_issue_url: STATUS[id] === 'issue_open' ? 'https://github/issues/77' : '',
       }
     }
-    if (label.startsWith('extract')) return { issue_id: id, issue_title: `T ${id}`, stack_trace: '#0 lib/a.dart:1', data_unavailable: false }
+    if (label.startsWith('extract')) {
+      const e = extra[id] || {}
+      return {
+        issue_id: id,
+        issue_title: `T ${id}`,
+        stack_trace: e.trace || `#0 lib/${id}.dart:1`,
+        affected_versions: e.versions || '5.21.7 (5530)',
+        affected_release_date: e.versions ? '2023-07-12' : '',
+        data_unavailable: false,
+      }
+    }
     if (label.startsWith('classify')) {
+      const e = extra[id] || {}
       return {
         issue_id: id,
         crash_type: 'null_safety',
-        confidence: HIGH.has(id) ? 'high' : 'low',
+        confidence: e.confidence || (HIGH.has(id) ? 'high' : 'low'),
+        already_handled: Boolean(e.handled),
+        handled_by_commit: e.handled ? e.handled.commit : '',
+        handled_in_version: e.handled ? e.handled.version : '',
+        call_sites: 'lib/a.dart:1',
         affected_file: 'lib/a.dart',
         fix_description: 'guard null',
         scope: 'app',
@@ -166,6 +185,101 @@ const tests = {
     const { result } = await run([], { mcpUnavailable: true, firebaseAuth: 'bogus' })
     assert.equal(result.firebase_auth, 'unknown')
     assert.match(result.message, /--reauth/)
+  },
+
+  async 'skips an issue seen only on old versions, without classifying it'() {
+    const { result, calls, prompts } = await run([], { extra: { old: { versions: '5.11.0 (5488)' } } })
+    assert.deepEqual(result.stale_version.map(r => r.issue_id), ['old'])
+    assert.match(result.stale_version[0].reason, /only seen on 5\.11\.0 \(5488\), released 2023-07-12; the current version on origin\/develop is 5\.21\.8/)
+    assert.ok(!calls.includes('classify:old'))
+    assert.ok(!result.github_issues_filed.some(r => r.issue_id === 'old'))
+    assert.match(prompts.Annotate, /issueId=old action=stale_version detail=only seen on 5\.11\.0/)
+  },
+
+  async 'a version one minor behind is not stale by default'() {
+    const { result } = await run(['--dry-run'], { extra: { recent: { versions: '5.20.4 (5520)' } } })
+    assert.deepEqual(result.stale_version, [])
+    assert.ok(result.planned.some(p => p.issue_id === 'recent'))
+  },
+
+  async '--stale-minors tunes and turns off the stale check'() {
+    const one = await run(['--dry-run', '--stale-minors', '1'], { extra: { recent: { versions: '5.20.4 (5520)' } } })
+    assert.deepEqual(one.result.stale_version.map(r => r.issue_id), ['recent'])
+    const off = await run(['--dry-run', '--stale-minors', '0'], { extra: { old: { versions: '5.11.0 (5488)' } } })
+    assert.deepEqual(off.result.stale_version, [])
+    assert.ok(off.result.planned.some(p => p.issue_id === 'old'))
+  },
+
+  async 'a version list it cannot parse is never stale'() {
+    const { result } = await run(['--dry-run'], { extra: { odd: { versions: '5.11.0 (5488), nightly' } } })
+    assert.deepEqual(result.stale_version, [])
+  },
+
+  async 'skips an issue whose error the code already handles'() {
+    const { result, prompts } = await run([], {
+      extra: { handled: { versions: '5.20.1 (5510)', handled: { commit: '4446182 (add onError)', version: '5.21.0' } } },
+    })
+    assert.deepEqual(result.already_handled.map(r => r.issue_id), ['handled'])
+    assert.match(result.already_handled[0].reason, /since 4446182 \(add onError\) \(shipped in 5\.21\.0\)/)
+    assert.ok(!result.github_issues_filed.some(r => r.issue_id === 'handled'))
+    assert.match(prompts['classify:handled'], /EVERY call to it/)
+    assert.match(prompts['classify:handled'], /thrown image failed to precache/)
+    assert.match(prompts['classify:handled'], /git show origin\/develop:<path>/)
+    assert.match(prompts.Annotate, /issueId=handled action=already_handled/)
+  },
+
+  async 'handling that shipped but did not stop the crash is filed, never auto-fixed'() {
+    const { result, prompts } = await run([], {
+      extra: { leaky: { versions: '5.21.3 (5525)', confidence: 'high', handled: { commit: 'abc1234 (guard)', version: '5.21.0' } } },
+    })
+    assert.deepEqual(result.already_handled, [])
+    assert.ok(result.github_issues_filed.some(r => r.issue_id === 'leaky'))
+    assert.ok(!result.prs_opened.some(r => r.issue_id === 'leaky'))
+    assert.match(prompts['issue:leaky'], /that handling does not stop it/)
+  },
+
+  async 'handling with an unknown ship version holds only for versions older than the base branch'() {
+    const older = await run(['--dry-run'], { extra: { h: { versions: '5.20.1 (5510)', handled: { commit: 'abc', version: '' } } } })
+    assert.deepEqual(older.result.already_handled.map(r => r.issue_id), ['h'])
+    const current = await run(['--dry-run'], { extra: { h: { versions: '5.21.8 (5533)', handled: { commit: 'abc', version: '' } } } })
+    assert.deepEqual(current.result.already_handled, [])
+    assert.match(current.result.planned.find(p => p.issue_id === 'h').handling_failed, /does not stop it/)
+  },
+
+  async 'groups FATAL and NON_FATAL issues with the same stack trace into one GitHub issue'() {
+    const trace = 'Exception: Invalid image data\nat NetworkImage._loadAsync (package:flutter/x.dart:153)'
+    const { result, calls, prompts } = await run([], {
+      extra: { fatal: { trace, errorType: 'FATAL' }, nonfatal: { trace: `${trace}\n`, errorType: 'NON_FATAL' } },
+    })
+    const filed = calls.filter(c => c === 'issue:fatal' || c === 'issue:nonfatal')
+    assert.equal(filed.length, 1)
+    const [primary] = filed
+    const other = primary === 'issue:fatal' ? 'nonfatal' : 'fatal'
+    assert.match(prompts[primary], /Issue ID: (fatal, nonfatal|nonfatal, fatal)/)
+    assert.match(prompts[primary], /Same crash also reported as: \w+ \((FATAL|NON_FATAL)/)
+    assert.deepEqual(result.grouped, [{ issue_id: other, grouped_with: primary.split(':')[1] }])
+    assert.ok(result.github_issues_filed.some(r => r.issue_id === other))
+    assert.match(prompts.Annotate, new RegExp(`issueId=${other} action=github_issue_filed`))
+  },
+
+  async 'a group is auto-fixed only when every issue in it is high confidence'() {
+    const trace = '#0 lib/shared.dart:9'
+    const { result } = await run([], { extra: { a: { trace, confidence: 'high' }, b: { trace, confidence: 'low' } } })
+    assert.ok(!result.prs_opened.some(r => r.issue_id === 'a' || r.issue_id === 'b'))
+    assert.ok(result.github_issues_filed.some(r => r.issue_id === 'a'))
+  },
+
+  async 'a grouped fix PR carries a footer per issue'() {
+    const trace = '#0 lib/shared.dart:9'
+    const { prompts, calls } = await run([], { extra: { a: { trace, confidence: 'high' }, b: { trace, confidence: 'high' } } })
+    const fix = calls.find(c => c === 'fix:a' || c === 'fix:b')
+    assert.match(prompts[fix], /"Crashlytics: crashlytics\/a", "Crashlytics: crashlytics\/b"|"Crashlytics: crashlytics\/b", "Crashlytics: crashlytics\/a"/)
+  },
+
+  async 'Discover reads the base branch version'() {
+    const { prompts } = await run(['--dry-run', '--base', 'develop'])
+    assert.match(prompts.Discover, /base_ref = "origin\/develop"/)
+    assert.match(prompts.Discover, /git show <base_ref>:pubspec\.yaml/)
   },
 
   async 'prompts never hard-code an MCP tool prefix'() {

@@ -43,22 +43,26 @@ The Firebase login expires from time to time. When it does, the monitor and the 
 | `--trend-factor <n>` | `3` | How many times its usual hourly rate a version's events must reach to count as trending |
 | `--trend-min-events <n>` | `10` | Minimum events on one version in the window to count as trending |
 | `--no-trending` | off | Only look for fresh and regressed issues |
+| `--stale-minors <n>` | `2` | Skip issues whose affected versions are all at least n minor versions behind the base branch's version; `0` turns it off |
 | `--dry-run` | off | Plan only: nothing is written to GitHub or Firebase |
 | `<package-id>...` | every app in the config files | Android package names or iOS bundle IDs |
 
 How it works:
 
-1. **Discover.** It detects the stack and resolves the app IDs. Then it lists the issues Crashlytics flags as **fresh** or **regressed** in the window, counting fatal, non-fatal and ANR events. It also finds **trending** issues: old issues whose events spike on one app version (see below). It skips issues an earlier run already noted.
+1. **Discover.** It detects the stack, resolves the app IDs and reads the app version on the base branch. Then it lists the issues Crashlytics flags as **fresh** or **regressed** in the window, counting fatal, non-fatal and ANR events. It also finds **trending** issues: old issues whose events spike on one app version (see below). It skips issues an earlier run already noted.
 2. **Check existing.** It searches GitHub issues, PRs and commits for the Crashlytics issue ID.
    - An issue fixed by a merged PR is skipped, unless it regressed after that PR.
    - An issue with an open PR is skipped.
 3. **Extract.** It takes the stack trace of the latest event and the affected versions from Crashlytics.
-4. **Classify.** It decides the crash type and whether the fix is mechanical and safe. Auth, payments and core data sync never count as safe.
-5. **Triage.** Each issue gets one of three outcomes:
+4. **Classify.**
+   - An issue seen only on versions at least `--stale-minors` minor versions behind the base branch is skipped: today's code no longer has that crash to fix.
+   - Otherwise it decides the crash type and whether the fix is mechanical and safe. Auth, payments and core data sync never count as safe.
+   - It reads the code at the base branch and checks whether every call to the failing API already handles the error. When the trace has no app frame, it finds that API from the error reason, for example `flutter_error_reason: thrown image failed to precache` → every `precacheImage` call. If they all handle it and the crash is only seen on versions before that handling shipped, the issue is skipped.
+5. **Triage.** Issues with the same stack trace (for example one crash filed as both FATAL and NON_FATAL) are grouped into one PR or one GitHub issue. Each issue or group gets one of three outcomes:
    - **A high-confidence crash** gets a minimal fix plus a regression test, in its own worktree. It is analyzed and opened as a PR whose commit carries a `Crashlytics: crashlytics/<id>` footer.
    - **A low-confidence crash** becomes a GitHub issue.
    - **A crash that already has an open GitHub issue** gets a comment on that issue instead.
-6. **Annotate.** It adds an `app-stability: <action> <url>` note to each triaged Crashlytics issue, so the next run doesn't repeat the work.
+6. **Annotate.** It adds an `app-stability: <action> <url or reason>` note to each triaged or skipped Crashlytics issue, so the next run doesn't repeat the work.
 
 ### Run it on a schedule
 
@@ -75,6 +79,7 @@ A [cloud scheduled task](https://code.claude.com/docs/en/routines) works too, bu
 
 - **Trending is computed, not read.** Crashlytics's API has no "trending" signal: its trending email works it out itself. The monitor does the same, per app version. It takes the issues with at least `--trend-min-events` events in the window and compares each version's hourly event rate with its rate over the previous 7 days. A version at `--trend-factor` times its usual rate or more makes the issue trending. Comparing per version catches a spike on one old version that the issue's total would hide. The result won't match Firebase's email exactly.
 - **The window decides what it sees.** Daily runs with the 24-hour default cover the timeline with no gaps. A spike is missed only when a run is skipped, for example because the machine was asleep. Then run once by hand with `--hours 48`. A small overlap such as `--hours 30` also catches events that reach Crashlytics late. Overlap creates no duplicates, because the notes stop an issue from being triaged twice. Don't make a wide window the default: a longer window dilutes a one-day spike in the trending check.
+- **Old versions are judged by version numbers.** The stale check compares major.minor with the `version:` on the base branch, so it assumes the app follows semantic versioning. A crash still happening on an old version that users can't update from is skipped too; lower `--stale-minors` or set it to `0` if that matters for your app.
 - **The notes live in Crashlytics.** If you delete an `app-stability:` note, the issue is triaged again on the next run.
 
 ## Release report
@@ -117,6 +122,7 @@ Everything language-specific lives in the `STACKS` object at the top of [`workfl
 - the source, SDK and wrapper frames;
 - the frame-to-path mapping;
 - the fix recipes;
+- the version file and the error reasons that name a failing API;
 - the analyze and test commands;
 - the test conventions.
 
@@ -128,7 +134,7 @@ To support Kotlin, Swift or React Native, add an entry and a test case.
 node plugins/app-stability/tests/simulate.mjs
 ```
 
-It runs the monitor workflow against stub agents and checks the triage paths, the dry run, deduplication, unsupported stacks and the MCP-unavailable exit. To try local changes, run `/plugin marketplace add /path/to/app-stability-plugin`.
+It runs the monitor workflow against stub agents and checks the triage paths, the dry run, deduplication, stale versions, already-handled errors, grouping by stack trace, unsupported stacks and the MCP-unavailable exit. To try local changes, run `/plugin marketplace add /path/to/app-stability-plugin`.
 
 ## License
 
