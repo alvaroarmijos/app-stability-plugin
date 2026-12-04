@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0
+
+`/app-stability:monitor` no longer files issues for crashes that are already resolved:
+
+- **Old versions.** An issue whose affected versions are all at least 2 minor versions behind the version on the base branch is skipped without being classified. A crash only on 5.11.0 when the base branch is at 5.21.8 needs no work. It's noted in Crashlytics and returned as `stale_version`, with the versions and the release date of the newest one. Tune it with `--stale-minors <n>`, or turn it off with `--stale-minors 0`. Versions it can't parse never count as stale.
+- **Errors the code already handles.** Classify now reads the code at the base branch. When the trace has no app frame, it finds the API that failed from the error reason (for example Flutter's `flutter_error_reason: thrown image failed to precache` → `precacheImage`) and checks every call to it, not one or two candidates. When every call already has the handling, the issue is noted and returned as `already_handled`, with the commit that added it and the version that shipped it. If the crash is still seen on that version or a later one, the handling didn't hold: the issue is filed as low confidence and says so.
+- **Same crash, several issues.** Issues with the same stack trace, for example one event filed by Crashlytics as both FATAL and NON_FATAL, now get one PR or one GitHub issue that lists every issue ID and warns not to add up their counts. Each grouped issue gets the same note, and the result lists them under `grouped`. A group is auto-fixed only when every issue in it is high confidence.
+- Discover now reads the base branch and the app version on it (`base_ref`, `current_version`).
+
 ## 0.6.0
 
 - `/app-stability:release-report`'s short report is simpler, for readers who aren't developers. Page 1 is the verdict in plain words with one card per platform: the first-week crash-free users in big type, the previous value, the change in words ("No real change", "Slightly better", ...) and the top crash to fix, noting a fix that's already merged. Page 2 has only the daily stability charts, one per platform, with no tables. The full report is unchanged.
